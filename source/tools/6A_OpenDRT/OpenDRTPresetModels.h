@@ -9,6 +9,7 @@
 //   index 2 v1.1       key "v11"         odt11_* ids from the v1.1 host table
 //   index 3 Tesseract  key "tesseract"   tess_* ids from the Tesseract host table
 //   index 4 Chromagnon key "chromagnon"  cmg_* ids from the Chromagnon host table
+//   index 5 AgX        key "agx"         agx_* ids from the AgX host table
 //
 // Never in any table: input gamut and transfer, display gamut and EOTF,
 // peak luminance and the HDR grey and purity controls, clamp, the
@@ -27,6 +28,7 @@
 #include "OpenDRTv11HostTable.h"
 #include "TesseractHostTable.h"
 #include "ChromagnonHostTable.h"
+#include "AgxHostTable.h"
 
 namespace ldt {
 namespace opendrt_presets {
@@ -38,22 +40,22 @@ using ldt::presets::kInLook;
 using ldt::presets::kInTonescale;
 using ldt::presets::kFullOnly;
 
-static const int kModelCount = 5;
+static const int kModelCount = 6;
 
 // Matches the odt_model choice order. Append-only.
 inline const char* modelKeyFor(int index)
 {
-    static const char* const keys[kModelCount] = { "default", "v101", "v11", "tesseract", "chromagnon" };
+    static const char* const keys[kModelCount] = { "default", "v101", "v11", "tesseract", "chromagnon", "agx" };
     return (index >= 0 && index < kModelCount) ? keys[index] : nullptr;
 }
 
 inline const char* modelLabelFor(int index)
 {
-    static const char* const labels[kModelCount] = { "Current", "v1.0.1", "v1.1", "Tesseract", "Chromagnon" };
+    static const char* const labels[kModelCount] = { "Current", "v1.0.1", "v1.1", "Tesseract", "Chromagnon", "AgX" };
     return (index >= 0 && index < kModelCount) ? labels[index] : "";
 }
 
-// -1 when the key is not one of the five.
+// -1 when the key is not one of the six.
 inline int modelIndexFor(const std::string& key)
 {
     for (int i = 0; i < kModelCount; ++i)
@@ -301,6 +303,27 @@ inline const std::vector<ParamDef>& chromagnonTable()
     return t;
 }
 
+// -- AgX ----------------------------------------------------------------------
+// The shared Input group and the Display group (gamut, EOTF, log output) are
+// delivery setup, never part of a preset.
+inline const std::vector<ParamDef>& agxTable()
+{
+    using namespace detail;
+    static const std::vector<ParamDef> t = [] {
+        std::vector<ParamDef> v;
+        double def[AGX_NDESC];
+        agx_default_values(def);
+        for (int i = 0; i < AGX_NDESC; ++i) {
+            const AgxDesc& d = kAgxDesc[i];
+            if (d.group == AGX_G_INPUT || d.group == AGX_G_DISPLAY) continue;
+            const unsigned fam = (d.group == AGX_G_TONESCALE) ? kInTonescale : kInLook;
+            v.push_back(fromDesc(d, def[i], fam, AGX_DOUBLE, AGX_BOOL));
+        }
+        return v;
+    }();
+    return t;
+}
+
 // The table for a model index (0 and 1 share one). Empty for anything else.
 inline const std::vector<ParamDef>& tableForModel(int index)
 {
@@ -310,6 +333,7 @@ inline const std::vector<ParamDef>& tableForModel(int index)
         case 2: return v11Table();
         case 3: return tesseractTable();
         case 4: return chromagnonTable();
+        case 5: return agxTable();
         default: return none;
     }
 }
@@ -354,7 +378,7 @@ inline bool checkImport(const ldt::presets::Preset& p, std::string& reason)
     return true;
 }
 
-// The OpenDRT store config with all five model keys and the import check.
+// The OpenDRT store config with all six model keys and the import check.
 inline ldt::presets::StoreConfig modelConfig()
 {
     ldt::presets::StoreConfig c = ldt::presets::openDrtConfig();

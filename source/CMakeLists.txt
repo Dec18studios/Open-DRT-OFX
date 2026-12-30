@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.20)
 # compiled with LDT_OPENDRT_STANDALONE so the OFX identifier resolves to
 # "com.dec18studios.OpenDRT" and the free build co-installs with the suite.
 #
-# Model control: Current, v1.0.1, v1.1, Tesseract, Chromagnon.
+# Model control: Current, v1.0.1, v1.1, Tesseract, Chromagnon, AgX.
 # GPU backends: Metal on macOS, CUDA and OpenCL on Windows and Linux.
 #
 # Build:
@@ -20,7 +20,7 @@ cmake_minimum_required(VERSION 3.20)
 # Result: bundle/OpenDRT.ofx.bundle, copy it to your OFX plugins directory.
 # ─────────────────────────────────────────────────────────────────────────────
 
-project(OpenDRT VERSION 2.5.0 LANGUAGES CXX)
+project(OpenDRT VERSION 2.6.0 LANGUAGES CXX)
 
 set(PLUGIN_BASENAME   "OpenDRT")
 set(PLUGIN_IDENTIFIER "com.dec18studios.OpenDRT")
@@ -131,23 +131,26 @@ set(OFX_SUPPORT_SOURCES
   ${LOCAL_OFX_SDK_DIR}/Support/Library/ofxsPropertyValidation.cpp
 )
 
-# -- Backend twins (one per model: Current/v1.0.1, v1.1, Tesseract, Chromagnon) -
+# -- Backend twins (one per model: Current/v1.0.1, v1.1, Tesseract, Chromagnon, AgX)
 set(OPENDRT_CUDA_SOURCES
   tools/6A_OpenDRT/cuda/OpenDRTCuda.cu
   tools/6A_OpenDRT/cuda/OpenDRTv11Cuda.cu
   tools/6A_OpenDRT/cuda/TesseractCuda.cu
-  tools/6A_OpenDRT/cuda/ChromagnonCuda.cu)
+  tools/6A_OpenDRT/cuda/ChromagnonCuda.cu
+  tools/6A_OpenDRT/cuda/AgxCuda.cu)
 set(OPENDRT_METAL_SOURCES
   tools/6A_OpenDRT/metal/OpenDRTMetal.mm
   tools/6A_OpenDRT/metal/OpenDRTv11Metal.mm
   tools/6A_OpenDRT/metal/TesseractMetal.mm
-  tools/6A_OpenDRT/metal/ChromagnonMetal.mm)
+  tools/6A_OpenDRT/metal/ChromagnonMetal.mm
+  tools/6A_OpenDRT/metal/AgxMetal.mm)
 set(OPENDRT_OPENCL_SOURCES
   shared/LdtOpenCL.cpp
   tools/6A_OpenDRT/opencl/OpenDRTOpenCL.cpp
   tools/6A_OpenDRT/opencl/OpenDRTv11OpenCL.cpp
   tools/6A_OpenDRT/opencl/TesseractOpenCL.cpp
-  tools/6A_OpenDRT/opencl/ChromagnonOpenCL.cpp)
+  tools/6A_OpenDRT/opencl/ChromagnonOpenCL.cpp
+  tools/6A_OpenDRT/opencl/AgxOpenCL.cpp)
 
 set(OPENDRT_BACKEND_SOURCES "")
 if(APPLE)
@@ -178,7 +181,8 @@ if(OPENDRT_HAS_OPENCL)
       "tools/6A_OpenDRT/opencl/OpenDRTOpenCLKernels.cl|OpenDRT"
       "tools/6A_OpenDRT/opencl/OpenDRTv11OpenCLKernels.cl|OpenDRTv11"
       "tools/6A_OpenDRT/opencl/TesseractOpenCLKernels.cl|Tesseract"
-      "tools/6A_OpenDRT/opencl/ChromagnonOpenCLKernels.cl|Chromagnon")
+      "tools/6A_OpenDRT/opencl/ChromagnonOpenCLKernels.cl|Chromagnon"
+      "tools/6A_OpenDRT/opencl/AgxOpenCLKernels.cl|Agx")
     string(REPLACE "|" ";" _parts "${_pair}")
     list(GET _parts 0 _cl)
     list(GET _parts 1 _sym)

@@ -3,7 +3,9 @@
 // transforms, Tesseract (core/TesseractAlgorithm.h) and Chromagnon
 // (core/ChromagnonAlgorithm.h). Same guards, argument order and buffer
 // conventions as the OpenDRT runners declared in OpenDRT.h. OpenDRT.cpp calls
-// them from render() when Model is Tesseract or Chromagnon.
+// them from render() when Model is Tesseract or Chromagnon. The AgX runners
+// (core/AgxAlgorithm.h, Model 5) follow the same rules and are called the
+// same way; AgX expects agx_defaults then agx_precompute.
 //
 // Every runner expects p_Params already filled (tesseract_defaults /
 // chromagnon_defaults or field by field) and then passed through
@@ -12,6 +14,7 @@
 
 #include "core/TesseractParams.h"
 #include "core/ChromagnonParams.h"
+#include "core/AgxParams.h"
 
 #ifdef LDT_HAS_CUDA
 // p_Stream is a cudaStream_t; p_Input / p_Output are device pointers at the
@@ -24,6 +27,10 @@ void RunChromagnonCudaKernel(void* p_Stream, int p_Width, int p_Height,
                              int p_SrcRowBytes, int p_DstRowBytes,
                              const ChromagnonParams* p_Params,
                              const float* p_Input, float* p_Output);
+void RunAgxCudaKernel(void* p_Stream, int p_Width, int p_Height,
+                      int p_SrcRowBytes, int p_DstRowBytes,
+                      const AgxParams* p_Params,
+                      const float* p_Input, float* p_Output);
 #endif
 
 #ifdef LDT_HAS_OPENCL
@@ -43,6 +50,12 @@ bool RunChromagnonOpenCLKernel(void* p_CmdQ, int p_Width, int p_Height,
                                const float* p_Input, float* p_Output,
                                int p_SrcOffX = 0, int p_SrcOffY = 0,
                                int p_SrcW = -1, int p_SrcH = -1);
+bool RunAgxOpenCLKernel(void* p_CmdQ, int p_Width, int p_Height,
+                        int p_SrcRowBytes, int p_DstRowBytes,
+                        const AgxParams* p_Params,
+                        const float* p_Input, float* p_Output,
+                        int p_SrcOffX = 0, int p_SrcOffY = 0,
+                        int p_SrcW = -1, int p_SrcH = -1);
 #endif
 
 #ifdef __APPLE__
@@ -56,4 +69,8 @@ void RunChromagnonMetalKernel(void* p_CmdQ, int p_Width, int p_Height,
                               int p_SrcRowBytes, int p_DstRowBytes,
                               const ChromagnonParams* p_Params,
                               const float* p_Input, float* p_Output);
+void RunAgxMetalKernel(void* p_CmdQ, int p_Width, int p_Height,
+                       int p_SrcRowBytes, int p_DstRowBytes,
+                       const AgxParams* p_Params,
+                       const float* p_Input, float* p_Output);
 #endif

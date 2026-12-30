@@ -19,6 +19,7 @@
 #include "AltDrtRunners.h"
 #include "TesseractHostTable.h"
 #include "ChromagnonHostTable.h"
+#include "AgxHostTable.h"
 #include "LdtControl.h"
 #include "LdtFactorySettings.h"
 #include "LdtPresetStore.h"
@@ -59,10 +60,11 @@ void RunOpenDRTMetalKernel(void* p_CmdQ, int p_Width, int p_Height,
 #endif
 
 // -- OFX parameter name constants (canonical OpenDRT names; never change) -------
-// Model choice: 0 Current, 1 v1.0.1, 2 v1.1, 3 Tesseract, 4 Chromagnon. The
-// v1.1 params use the odt11_ prefix (OpenDRTv11HostTable.h, kOdt11Desc), the
-// Tesseract params tess_ (TesseractHostTable.h, kTessDesc) and the Chromagnon
-// params cmg_ (ChromagnonHostTable.h, kCmgDesc).
+// Model choice: 0 Current, 1 v1.0.1, 2 v1.1, 3 Tesseract, 4 Chromagnon, 5 AgX.
+// The v1.1 params use the odt11_ prefix (OpenDRTv11HostTable.h, kOdt11Desc), the
+// Tesseract params tess_ (TesseractHostTable.h, kTessDesc), the Chromagnon
+// params cmg_ (ChromagnonHostTable.h, kCmgDesc) and the AgX params agx_
+// (AgxHostTable.h, kAgxDesc).
 static const char* kODT_Model            = "odt_model";
 // Input / Output
 static const char* kODT_InGamut          = "in_gamut";
@@ -374,8 +376,31 @@ private:
     OFX::Image*      _srcImg;
 };
 
+// CPU worker for the AgX model (Model choice index 5).
+class AgxProcessor : public OFX::ImageProcessor {
+public:
+    explicit AgxProcessor(OFX::ImageEffect& effect)
+        : OFX::ImageProcessor(effect), _srcImg(nullptr) {}
+
+    void setParams(const AgxParams& p) { _params = p; }
+    void setSrcImg(OFX::Image* v)      { _srcImg = v; }
+
+    void multiThreadProcessImages(OfxRectI window) override;
+
+private:
+    AgxParams   _params;
+    OFX::Image* _srcImg;
+};
+
+#ifndef LDT_OPENDRT_STANDALONE
+class OpenDRTMatch;   // Match Mode, suite build only (match/OpenDRTMatch.h)
+#endif
+
 // -- OpenDRTPlugin -------------------------------------------------------------
 class OpenDRTPlugin : public OFX::ImageEffect {
+#ifndef LDT_OPENDRT_STANDALONE
+    friend class OpenDRTMatch;
+#endif
 public:
     explicit OpenDRTPlugin(OfxImageEffectHandle handle);
     ~OpenDRTPlugin() override;
@@ -428,6 +453,10 @@ private:
     void setStringQuietly(OFX::StringParam* p, const std::string& v);
     void setChoiceQuietly(OFX::ChoiceParam* p, int v);
 
+    // buildParams = buildParamsRaw then opendrt_precompute. Raw is every value
+    // read from the params plus the gate and preset resolution, before the
+    // display encoding remap and the ts_* constants.
+    OpenDRTParams buildParamsRaw(double time) const;
     OpenDRTParams buildParams(double time, int width, int height) const;
     // Hide/show the feature-detail groups based on their enable toggles + beta
     // gate, mirroring canonical OpenDRT's setEnabledness().
@@ -452,6 +481,9 @@ private:
     TesseractParams buildTessParams(double time) const;
     void readCmgValues(double time, double* v) const;
     ChromagnonParams buildCmgParams(double time) const;
+    // AgX: same pattern (read every agx_ value, then build + precompute).
+    void readAgxValues(double time, double* v) const;
+    AgxParams buildAgxParams(double time) const;
 
     OFX::Clip* _srcClip = nullptr;
     OFX::Clip* _dstClip = nullptr;
@@ -472,6 +504,10 @@ private:
     OFX::BooleanParam* _cmgBool[CMG_NDESC]   = {};
     OFX::ChoiceParam*  _cmgChoice[CMG_NDESC] = {};
     OFX::GroupParam*   _cmgGroups[CMG_G_COUNT] = {};
+    OFX::DoubleParam*  _agxDouble[AGX_NDESC] = {};
+    OFX::BooleanParam* _agxBool[AGX_NDESC]   = {};
+    OFX::ChoiceParam*  _agxChoice[AGX_NDESC] = {};
+    OFX::GroupParam*   _agxGroups[AGX_G_COUNT] = {};
     // Diagnostics group: shown for Current, v1.0.1 and v1.1 only.
     OFX::GroupParam*   _diagnosticsGroup = nullptr;
     // Current-only groups hidden on v1.1 (the feature groups below are also
@@ -617,11 +653,19 @@ private:
     int  _pendingMenuIndex = -1;   // deferred my_preset index fix-up, -1 none
     bool _projectLoaded = false;   // latched on the first user edit or beginEdit
     bool _isApplying    = false;   // set while the plugin writes params itself
+    // Set when a control-channel write skipped a host UI update (no UI property
+    // writes off the main thread); the next user-edit changedParam redoes it.
+    std::atomic<bool> _visibilityDirty{false};   // refreshVisibility / setEnabledness
+    std::atomic<bool> _presetMenuDirty{false};   // rebuildPresetMenu
 
     // Claude control channel (inert until ~/.ofx-lookdevtools/armed exists).
     std::unique_ptr<ldt::control::Channel> _control;
     // Factory Settings (user starting points). Built before _control binds.
     std::unique_ptr<ldt::factory::Controller> _factory;
+#ifndef LDT_OPENDRT_STANDALONE
+    // Match Mode (suite only). Last, so it is destroyed first.
+    std::unique_ptr<OpenDRTMatch> _match;
+#endif
 };
 
 // -- OpenDRTFactory ------------------------------------------------------------

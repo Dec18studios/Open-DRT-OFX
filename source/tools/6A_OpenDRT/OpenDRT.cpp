@@ -21,6 +21,11 @@
 
 #include "OpenDRT.h"
 #include "LdtFileDialogs.h"
+#ifndef LDT_OPENDRT_STANDALONE
+  #include "OpenDRTMatch.h"
+  #include "OpenDRTMatchView.h"
+  #include "LdtSourceCapture.h"
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -140,7 +145,8 @@ enum OdtModel {
     ODT_MODEL_V11     = 2,   // upstream v1.1 model, own controls (odt11_*)
     ODT_MODEL_TESSERACT  = 3,  // Tesseract display transform, own controls (tess_*)
     ODT_MODEL_CHROMAGNON = 4,  // Chromagnon display transform, own controls (cmg_*)
-    ODT_MODEL_COUNT   = 5
+    ODT_MODEL_AGX        = 5,  // AgX view transform, own controls (agx_*)
+    ODT_MODEL_COUNT   = 6
 };
 } // namespace
 
@@ -303,6 +309,38 @@ void ChromagnonProcessor::multiThreadProcessImages(OfxRectI window) {
             float a    = srcRow ? srcRow[s + 3] : 1.f;
             float3 out = chromagnon_processPixel(in_, window.x1 + i, window.y1 + j,
                                                  w, h, &_params);
+            dstRow[s + 0] = out.x;
+            dstRow[s + 1] = out.y;
+            dstRow[s + 2] = out.z;
+            dstRow[s + 3] = a;
+        }
+    }
+}
+
+// AgX CPU path: same buffer walk as the Current model.
+void AgxProcessor::multiThreadProcessImages(OfxRectI window) {
+    const float* srcBase = static_cast<const float*>(
+        _srcImg ? _srcImg->getPixelAddress(window.x1, window.y1) : nullptr);
+    float* dstBase = static_cast<float*>(
+        _dstImg->getPixelAddress(window.x1, window.y1));
+    if (!dstBase) return;
+
+    const int srcRowStride = (_srcImg ? _srcImg->getRowBytes()
+                                       : _dstImg->getRowBytes()) / (int)sizeof(float);
+    const int dstRowStride = _dstImg->getRowBytes() / (int)sizeof(float);
+    const int w = window.x2 - window.x1;
+    const int h = window.y2 - window.y1;
+
+    for (int j = 0; j < h; ++j) {
+        if (_effect.abort()) break;
+        const float* srcRow = srcBase ? srcBase + (size_t)j * srcRowStride : nullptr;
+        float*       dstRow = dstBase + (size_t)j * dstRowStride;
+        for (int i = 0; i < w; ++i) {
+            const int s = i * 4;
+            float3 in_ = srcRow ? make_float3(srcRow[s + 0], srcRow[s + 1], srcRow[s + 2])
+                                : make_float3(0.f, 0.f, 0.f);
+            float a    = srcRow ? srcRow[s + 3] : 1.f;
+            float3 out = agx_processPixel(in_, &_params);
             dstRow[s + 0] = out.x;
             dstRow[s + 1] = out.y;
             dstRow[s + 2] = out.z;
@@ -481,6 +519,17 @@ OpenDRTPlugin::OpenDRTPlugin(OfxImageEffectHandle handle)
     }
     for (int g = 1; g < CMG_G_COUNT; ++g)
         _cmgGroups[g] = fetchGroupParam(kCmgGroups[g].name);
+    // -- AgX params (slot 0 is the shared Input group) --
+    for (int i = 0; i < AGX_NDESC; ++i) {
+        const AgxDesc& d = kAgxDesc[i];
+        switch (d.kind) {
+        case AGX_DOUBLE: _agxDouble[i] = fetchDoubleParam(d.name);  break;
+        case AGX_BOOL:   _agxBool[i]   = fetchBooleanParam(d.name); break;
+        default:         _agxChoice[i] = fetchChoiceParam(d.name);  break;
+        }
+    }
+    for (int g = 1; g < AGX_G_COUNT; ++g)
+        _agxGroups[g] = fetchGroupParam(kAgxGroups[g].name);
     _diagnosticsGroup = fetchGroupParam("DiagnosticsGroup");
 
     // -- My Presets --
@@ -511,6 +560,11 @@ OpenDRTPlugin::OpenDRTPlugin(OfxImageEffectHandle handle)
         }));
     _factory->onConstructed();
 
+#ifndef LDT_OPENDRT_STANDALONE
+    // -- Match Mode (suite only). Fetches its own clip and params. --
+    _match.reset(new OpenDRTMatch(*this));
+#endif
+
     // -- Claude control channel --
     // Last, after every fetch above: bind() re-fetches each whitelisted param by
     // name. Disarmed this costs one stat per render and starts no thread.
@@ -520,6 +574,11 @@ OpenDRTPlugin::OpenDRTPlugin(OfxImageEffectHandle handle)
 }
 
 OpenDRTPlugin::~OpenDRTPlugin() {
+#ifndef LDT_OPENDRT_STANDALONE
+    // Stop a running Match Look Stack before the control channel goes: its
+    // worker and its queued main thread writes reach the nodes through it.
+    if (_match) _match->shutdown();
+#endif
     if (_control) _control->shutdown();
 }
 
@@ -528,6 +587,10 @@ OpenDRTPlugin::~OpenDRTPlugin() {
 // its sliders stay in view. Only the two Filmic groups are still gated: they
 // need the Beta Features master gate plus Filmic Mode.
 void OpenDRTPlugin::setEnabledness() {
+    // Never write host UI properties from the control channel's poll thread:
+    // mark dirty, changedParam re-runs refreshVisibility on the next user edit.
+    if (ldt::control::inRemoteApply()) { _visibilityDirty.store(true); return; }
+
     bool beta = false;   _betaFeatures->getValue(beta);
     bool filmic = false; _filmicMode->getValue(filmic);
 
@@ -549,7 +612,12 @@ int OpenDRTPlugin::modelAt(double time) const {
 // params (Input Gamut, and Tonescale Curve which drives the v1.1 curve view).
 // Tesseract and Chromagnon show their own tess_* / cmg_* params plus Input
 // Gamut; neither has a curve view, so the Diagnostics group is hidden.
+// AgX works the same way with its agx_* params.
 void OpenDRTPlugin::refreshVisibility() {
+    // Never write host UI properties from the control channel's poll thread:
+    // mark dirty, changedParam re-runs this on the next user edit.
+    if (ldt::control::inRemoteApply()) { _visibilityDirty.store(true); return; }
+
     int m = 0;
     _model->getValue(m);
     if (m < 0 || m >= ODT_MODEL_COUNT) m = ODT_MODEL_CURRENT;
@@ -558,6 +626,7 @@ void OpenDRTPlugin::refreshVisibility() {
     const bool v11  = (m == ODT_MODEL_V11);
     const bool tess = (m == ODT_MODEL_TESSERACT);
     const bool cmg  = (m == ODT_MODEL_CHROMAGNON);
+    const bool agx  = (m == ODT_MODEL_AGX);
 
     // Current-model params that sit in groups shared with the other models.
     _inOetf->setIsSecret(!cur);
@@ -626,6 +695,15 @@ void OpenDRTPlugin::refreshVisibility() {
     }
     for (int g = 1; g < CMG_G_COUNT; ++g)
         if (_cmgGroups[g]) _cmgGroups[g]->setIsSecret(!cmg);
+
+    // AgX params and groups.
+    for (int i = 0; i < AGX_NDESC; ++i) {
+        if (_agxDouble[i]) _agxDouble[i]->setIsSecret(!agx);
+        if (_agxBool[i])   _agxBool[i]->setIsSecret(!agx);
+        if (_agxChoice[i]) _agxChoice[i]->setIsSecret(!agx);
+    }
+    for (int g = 1; g < AGX_G_COUNT; ++g)
+        if (_agxGroups[g]) _agxGroups[g]->setIsSecret(!agx);
 }
 
 // Slider values of every v1.1 param, in kOdt11Desc order.
@@ -700,6 +778,30 @@ ChromagnonParams OpenDRTPlugin::buildCmgParams(double time) const {
     _inGamut->getValueAtTime(time, inGamut);
     ChromagnonParams p;
     cmg_build(v, inGamut, &p);
+    return p;
+}
+
+// Control values of every AgX param, in kAgxDesc order.
+void OpenDRTPlugin::readAgxValues(double time, double* v) const {
+    for (int i = 0; i < AGX_NDESC; ++i) {
+        v[i] = 0.0;
+        if (_agxDouble[i]) {
+            _agxDouble[i]->getValueAtTime(time, v[i]);
+        } else if (_agxBool[i]) {
+            bool b = false; _agxBool[i]->getValueAtTime(time, b); v[i] = b ? 1.0 : 0.0;
+        } else if (_agxChoice[i]) {
+            int c = 0; _agxChoice[i]->getValueAtTime(time, c); v[i] = (double)c;
+        }
+    }
+}
+
+AgxParams OpenDRTPlugin::buildAgxParams(double time) const {
+    double v[AGX_NDESC];
+    readAgxValues(time, v);
+    int inGamut = 15;
+    _inGamut->getValueAtTime(time, inGamut);
+    AgxParams p;
+    agx_build(v, inGamut, &p);
     return p;
 }
 
@@ -924,6 +1026,10 @@ int OpenDRTPlugin::selectedEntryIndex() const {
 
 void OpenDRTPlugin::rebuildPresetMenu(double time, bool fixNow) {
     if (!_myPreset) return;
+    // The option list is a host UI property: never rebuild it from the control
+    // channel's poll thread. Skipping the whole rebuild keeps _presetMenu in
+    // step with the menu the user still sees; the next user edit rebuilds it.
+    if (ldt::control::inRemoteApply()) { _presetMenuDirty.store(true); return; }
     std::vector<PresetMenuEntry> entries;
     try {
         ldt::presets::Store& st = odtPresetStore();
@@ -1348,6 +1454,11 @@ bool OpenDRTPlugin::handlePresetManager(const OFX::InstanceChangedArgs& args,
 // preset values when the user picks a Look/Tonescale preset.
 void OpenDRTPlugin::changedParam(const OFX::InstanceChangedArgs& args,
                                  const std::string& paramName) {
+    // A remote (control channel) write skipped a panel refresh; the first real
+    // user edit afterwards runs it on the host's UI thread.
+    if (args.reason == OFX::eChangeUserEdit && _visibilityDirty.exchange(false))
+        refreshVisibility();
+
     if (_factory && _factory->handleChangedParam(args, paramName)) return;
 
     // Params written by the plugin itself (a preset apply, a quiet fix-up)
@@ -1356,8 +1467,17 @@ void OpenDRTPlugin::changedParam(const OFX::InstanceChangedArgs& args,
 
     if (args.reason == OFX::eChangeUserEdit) {
         _projectLoaded = true;
-        if (paramName != kODT_MyPreset) runPendingPresetFixup();
+        if (paramName != kODT_MyPreset) {
+            // Not on a my_preset pick: that index refers to the menu as shown,
+            // so the deferred rebuild waits for the next other edit.
+            if (_presetMenuDirty.exchange(false)) rebuildPresetMenu(args.time, true);
+            runPendingPresetFixup();
+        }
     }
+
+#ifndef LDT_OPENDRT_STANDALONE
+    if (_match && _match->handleChangedParam(args, paramName)) return;
+#endif
 
     if (handlePresetManager(args, paramName)) return;
 
@@ -1420,6 +1540,18 @@ void OpenDRTPlugin::changedParam(const OFX::InstanceChangedArgs& args,
 }
 
 OpenDRTParams OpenDRTPlugin::buildParams(double time, int /*w*/, int /*h*/) const {
+    OpenDRTParams p = buildParamsRaw(time);
+
+    // -- Per-frame precompute: display-encoding remap + ts_* tonescale constants.
+    //    Mutates p.displayGamut/p.eotf to the canonical pair the kernel reads. --
+    opendrt_precompute(&p);
+
+    return p;
+}
+
+// Every value read from the params, gates and preset flags resolved, before
+// opendrt_precompute. Match Mode reads this to see the slider values as set.
+OpenDRTParams OpenDRTPlugin::buildParamsRaw(double time) const {
     OpenDRTParams p{};
 
     // -- Choice params --
@@ -1567,10 +1699,6 @@ OpenDRTParams OpenDRTPlugin::buildParams(double time, int /*w*/, int /*h*/) cons
     // reaches here (render dispatches it to its own kernel).
     p.mathVariant = (modelAt(time) == ODT_MODEL_V101) ? 1 : 0;
 
-    // -- Per-frame precompute: display-encoding remap + ts_* tonescale constants.
-    //    Mutates p.displayGamut/p.eotf to the canonical pair the kernel reads. --
-    opendrt_precompute(&p);
-
     return p;
 }
 
@@ -1582,10 +1710,27 @@ bool OpenDRTPlugin::isIdentity(const OFX::IsIdentityArguments& /*args*/,
 
 void OpenDRTPlugin::render(const OFX::RenderArguments& args) {
     if (_control) _control->onRender();
+#ifndef LDT_OPENDRT_STANDALONE
+    if (_control) _control->noteRender(args);   // look stack render stamp
+#endif
 
     std::unique_ptr<OFX::Image> srcImg(_srcClip->fetchImage(args.time));
+#ifndef LDT_OPENDRT_STANDALONE
+    // One shot Source capture (suite only). Disarmed it returns before any
+    // filesystem call; see match/LdtSourceCapture.h.
+    ldtcap::captureSourceIfRequested(_control.get(), args, srcImg.get());
+    // Match Look Stack grab (suite only). Disarmed: one atomic load.
+    if (_match) _match->offerSource(args, srcImg.get());
+#endif
     std::unique_ptr<OFX::Image> dstImg(_dstClip->fetchImage(args.time));
     if (!dstImg.get()) return;
+
+#ifndef LDT_OPENDRT_STANDALONE
+    // Match View (suite only): a post pass on the finished output. Built here,
+    // it makes the one viewAt check; its destructor runs the pass after
+    // whichever render path below returns, and does nothing at Output.
+    OpenDRTMatchViewPass matchViewPass(_match.get(), args, dstImg.get());
+#endif
 
     OfxRectI bounds = dstImg->getBounds();
     int width  = bounds.x2 - bounds.x1;
@@ -1739,6 +1884,54 @@ void OpenDRTPlugin::render(const OFX::RenderArguments& args) {
         return;
     }
 
+    // -- AgX model: own params and kernels, same buffer conventions --
+    if (modelAt(args.time) == ODT_MODEL_AGX) {
+        const AgxParams mp = buildAgxParams(args.time);
+#ifdef LDT_HAS_CUDA
+        if (args.pCudaStream && srcImg.get()) {
+            const float* src = static_cast<const float*>(srcImg->getPixelAddress(bounds.x1, bounds.y1));
+            float*       dst = static_cast<float*>(dstImg->getPixelAddress(bounds.x1, bounds.y1));
+            RunAgxCudaKernel(args.pCudaStream, width, height,
+                             srcRowBytes, dstRowBytes, &mp, src, dst);
+            return;
+        }
+#endif
+#ifdef LDT_HAS_OPENCL
+        if (args.pOpenCLCmdQ && srcImg.get()) {
+            const OfxRectI sb = srcImg->getBounds();
+            RunAgxOpenCLKernel(args.pOpenCLCmdQ, width, height,
+                               srcRowBytes, dstRowBytes, &mp,
+                               static_cast<const float*>(srcImg->getPixelData()),
+                               static_cast<float*>(dstImg->getPixelData()),
+                               bounds.x1 - sb.x1, bounds.y1 - sb.y1,
+                               sb.x2 - sb.x1, sb.y2 - sb.y1);
+            return;
+        }
+        if (args.pOpenCLCmdQ) {
+            RunAgxOpenCLKernel(args.pOpenCLCmdQ, width, height,
+                               srcRowBytes, dstRowBytes, &mp,
+                               nullptr, static_cast<float*>(dstImg->getPixelData()));
+            return;
+        }
+#endif
+#ifdef __APPLE__
+        if (args.pMetalCmdQ && srcImg.get()) {
+            const float* src = static_cast<const float*>(srcImg->getPixelAddress(bounds.x1, bounds.y1));
+            float*       dst = static_cast<float*>(dstImg->getPixelAddress(bounds.x1, bounds.y1));
+            RunAgxMetalKernel(args.pMetalCmdQ, width, height,
+                              srcRowBytes, dstRowBytes, &mp, src, dst);
+            return;
+        }
+#endif
+        AgxProcessor processor(*this);
+        processor.setDstImg(dstImg.get());
+        processor.setSrcImg(srcImg.get());
+        processor.setRenderWindow(args.renderWindow);
+        processor.setParams(mp);
+        processor.process();
+        return;
+    }
+
     OpenDRTParams params = buildParams(args.time, width, height);
 
     // -- CUDA path -------------------------------------------------------------
@@ -1833,6 +2026,10 @@ void OpenDRTFactory::describeInContext(OFX::ImageEffectDescriptor& desc,
     dstClip->addSupportedComponent(ePixelComponentAlpha);
     dstClip->setSupportsTiles(kSupportsTiles);
 
+#ifndef LDT_OPENDRT_STANDALONE
+    OpenDRTMatch::describeClip(desc);   // optional "Graded" input, suite only
+#endif
+
     PageParamDescriptor* page = desc.definePageParam("Controls");
 
     // -- Input & Output Settings group. Defined before Model so Model can be
@@ -1852,13 +2049,15 @@ void OpenDRTFactory::describeInContext(OFX::ImageEffectDescriptor& desc,
         p->setHint("Current: the original model existing grades were made on. "
                    "v1.0.1: same controls plus the upstream purity softclip fix. "
                    "v1.1: the newer upstream model with its own controls and defaults. "
-                   "Tesseract and Chromagnon: alternate display transforms, each with "
-                   "its own controls (Input Gamut is shared).");
+                   "Tesseract, Chromagnon and AgX: alternate display transforms, each with "
+                   "its own controls (Input Gamut is shared). AgX pulls bright colors "
+                   "in toward white before a log tonescale, then pushes them back out.");
         p->appendOption("Current");
         p->appendOption("v1.0.1");
         p->appendOption("v1.1");
         p->appendOption("Tesseract");
         p->appendOption("Chromagnon");
+        p->appendOption("AgX");
         p->setDefault(ODT_MODEL_CURRENT);
         p->setAnimates(false);
         p->setParent(*inputGroup);
@@ -2372,7 +2571,7 @@ void OpenDRTFactory::describeInContext(OFX::ImageEffectDescriptor& desc,
     // My Presets + Save and Share (design 3.9). Defined after every existing
     // param so no id moves, and before Factory Settings, which stays last.
     // my_preset is top-level, not in PresetGroup: PresetGroup is hidden on
-    // the v1.1 / Tesseract / Chromagnon models, and user presets cover all five.
+    // the v1.1 / Tesseract / Chromagnon / AgX models, and user presets cover all six.
     {
         ChoiceParamDescriptor* p = desc.defineChoiceParam(kODT_MyPreset);
         p->setLabel("My Presets");
@@ -2447,6 +2646,33 @@ void OpenDRTFactory::describeInContext(OFX::ImageEffectDescriptor& desc,
         }
     }
 
+#ifndef LDT_OPENDRT_STANDALONE
+    // Match Mode: appended after every existing tool param (restore order).
+    OpenDRTMatch::describeParams(desc, page);
+#endif
+
+    // AgX (Model 5): appended after every existing param, before Factory
+    // Settings, so no existing param moves.
+    static_assert(AGX_DOUBLE == 0 && AGX_BOOL == 1 && AGX_CHOICE == 2, "kind ids");
+    {
+        GroupParamDescriptor* agxGroups[AGX_G_COUNT] = {};
+        agxGroups[AGX_G_INPUT] = inputGroup;
+        for (int g = 1; g < AGX_G_COUNT; ++g) {
+            const AgxGroupInfo& gi = kAgxGroups[g];
+            agxGroups[g] = desc.defineGroupParam(gi.name);
+            agxGroups[g]->setLabels(gi.label, gi.label, gi.label);
+            agxGroups[g]->setOpen(gi.open);
+            page->addChild(*agxGroups[g]);
+        }
+        double def[AGX_NDESC];
+        agx_default_values(def);
+        for (int i = 0; i < AGX_NDESC; ++i) {
+            const AgxDesc& d = kAgxDesc[i];
+            defineAltParam(d.name, d.label, d.hint, d.kind, d.mn, d.mx, d.inc,
+                           d.opts, d.nopts, def[i], agxGroups[d.group]);
+        }
+    }
+
     // Factory Settings: user starting points. Always last.
     ldt::factory::Options factory;
     factory.pluginId = getID();
@@ -2455,6 +2681,10 @@ void OpenDRTFactory::describeInContext(OFX::ImageEffectDescriptor& desc,
     // User preset state is per machine, never a factory starting point.
     factory.excludeIds = { kODT_DiagnosticsMode, kODT_RgbChips, kODT_TonescaleMap, kODT_MyPreset };
     factory.excludePrefixes = { kODT_PmPrefix };
+#ifndef LDT_OPENDRT_STANDALONE
+    // Match Mode is per clip, never part of a starting point.
+    factory.excludePrefixes.push_back(odtmatch::kPrefix);
+#endif
     ldt::factory::describe(desc, page, factory);
 }
 

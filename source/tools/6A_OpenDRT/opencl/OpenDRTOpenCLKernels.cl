@@ -49,12 +49,24 @@
 #define _tanf(x)         tan((float)(x))
 #define _acosf(x)        acos((float)(x))
 #define _sqrtf(x)        sqrt((float)(x))
-#define _atan2f(y,x)     atan2((float)(y),(float)(x))
+#define _atan2f(y,x)     odt_atan2((float)(y),(float)(x))
 #define _copysignf(x,y)  copysign((float)(x),(float)(y))
 #define _fmod(x,y)       fmod((float)(x),(float)(y))
 #define _fmodf(x,y)      fmod((float)(x),(float)(y))
 #define make_float2(a,b)   ((float2)((a),(b)))
 #define make_float3(a,b,c) ((float3)((a),(b),(c)))
+
+// atan2(0, 0) special cases are not guaranteed under -cl-fast-relaxed-math
+// (Metal gets them wrong outright). Neutral pixels hit exactly that case in
+// the hue angle, so give the C99 results for both-zero, built-in otherwise.
+static inline float odt_atan2(float y, float x)
+{
+    if (y == 0.0f && x == 0.0f) {
+        const float m = signbit(x) ? 3.14159265358979f : 0.0f;
+        return signbit(y) ? -m : m;
+    }
+    return atan2(y, x);
+}
 
 #define ODT_SQRT3 1.73205080756887729353f
 #define ODT_PI    3.14159265358979323846f

@@ -397,6 +397,9 @@ void Channel::shutdown()
 {
     if (m_ShutDown.exchange(true)) return;   // idempotent
 
+#ifndef LDT_OPENDRT_STANDALONE
+    unregisterLive();   // first, so no stack operation picks a dying channel
+#endif
     m_PollStop.store(true);
     try {
         std::lock_guard<std::mutex> lk(m_ThreadMutex);
@@ -451,6 +454,10 @@ void Channel::bind()
             m_Available[i] = 0;
         }
     }
+
+#ifndef LDT_OPENDRT_STANDALONE
+    registerLive();
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -504,6 +511,7 @@ void Channel::onRender()
     // Exactly one stat of the sentinel per render call. Everything else below
     // is skipped while disarmed.
     const bool armedNow = armed();
+    m_ArmedAtLastRender.store(armedNow, std::memory_order_relaxed);
     syncPollThread(armedNow);
     if (armedNow) heartbeat();
 }
@@ -534,7 +542,8 @@ void Channel::syncPollThread(bool p_Armed)
 
         m_PollStop.store(false);
         m_PollRunning.store(true);
-        m_LastGradeMtime = 0;   // force a re-read of grade.json on re-arm
+        m_LastGradeMtime = 0;   // re-check grade.json on re-arm (pollLoop skips an
+                                // already-answered leftover; see shouldSkipStaleGrade)
         try {
             m_PollThread = std::thread(&Channel::pollLoop, this);
         } catch (...) {
@@ -552,12 +561,41 @@ void Channel::syncPollThread(bool p_Armed)
 
 void Channel::pollLoop()
 {
+    // The stale-grade check runs once, on this thread, for the grade.json that
+    // is already on disk when the thread starts. Every later mtime change is
+    // consumed regardless of seq.
+    bool atPollStart = true;
+
     while (!m_PollStop.load()) {
         if (!armed()) break;   // sentinel gone: stop all file IO
 
         const std::string dir = instanceDir();
         if (!dir.empty()) {
-            const uint64_t mt = mtimeNanos(joinPath(dir, "grade.json"));
+            const std::string gradePath = joinPath(dir, "grade.json");
+            const uint64_t mt = mtimeNanos(gradePath);
+
+            if (atPollStart) {
+                atPollStart = false;
+                if (mt != 0) {
+                    // A leftover grade.json that this node already answered
+                    // (applied.json has an equal or higher seq and is at least
+                    // as new) is not re-applied on arm / re-arm / reload.
+                    // Mark it seen; never delete or rewrite either file.
+                    std::string gradeText, appliedText;
+                    const std::string appliedPath = joinPath(dir, "applied.json");
+                    const bool gradeRead   = readFile(gradePath, gradeText);
+                    const uint64_t appliedMt = mtimeNanos(appliedPath);
+                    const bool appliedRead = appliedMt != 0 && readFile(appliedPath, appliedText);
+                    // Re-stat: if grade.json changed under the read, consume it.
+                    const bool stable = mtimeNanos(gradePath) == mt;
+                    if (gradeRead && stable &&
+                        detail::shouldSkipStaleGrade(gradeText, mt, appliedRead,
+                                                     appliedText, appliedMt)) {
+                        m_LastGradeMtime = mt;
+                    }
+                }
+            }
+
             if (mt != 0 && mt != m_LastGradeMtime) {
                 m_LastGradeMtime = mt;
                 try {
@@ -611,7 +649,17 @@ void Channel::consumeControlFile()
     // Spontaneous setValue does not schedule a re-render on this host; the
     // external controller is responsible for nudging Resolve. That is expected.
     if (!decoded.values.empty()) {
+#ifndef LDT_OPENDRT_STANDALONE
+        // Shared with applyLenient() so a look stack import and a remote grade
+        // never interleave their writes on this node.
+        std::unique_lock<std::timed_mutex> applyLock(m_ApplyMutex);
+#endif
         try {
+            // Marks this thread as a remote apply for every changedParam the
+            // host runs synchronously from the writes below (see
+            // inRemoteApply()). Restored on scope exit, exception or not.
+            RemoteApplyScope remoteScope;
+
             m_Effect.beginEditBlock("LookDevTools remote grade");
 
             for (size_t k = 0; k < decoded.values.size(); ++k) {
@@ -694,6 +742,204 @@ void Channel::heartbeat()
     if (!ensureDir(dir)) return;
     touchFile(joinPath(dir, "heartbeat"));
 }
+
+#ifndef LDT_OPENDRT_STANDALONE
+// ── Look stack support (suite only) ──────────────────────────────────────────
+//
+// Live list locking: a std::recursive_mutex that the 6A stack export / import
+// holds (through LiveLock) for the WHOLE operation, and that unregisterLive()
+// takes from shutdown(). Copying pointers out and re-checking liveness alone
+// leaves a window between the re-check and the use in which another thread
+// could finish destroying the instance; holding the lock closes it, because a
+// destructor on another thread now waits until the operation is done.
+// Recursive, because the operation runs on the host's main thread and calls
+// setValue / getValue on other instances: if the host ever re-enters and
+// destroys an instance synchronously on that same thread, shutdown() must not
+// self-deadlock. That case is why callers also re-check isLive() after each
+// host call before touching a channel again.
+//
+// Nothing here runs at render time: noteRender() only touches the channel's
+// own atomics and the global counter.
+namespace {
+
+std::recursive_mutex& liveMutex()
+{
+    static std::recursive_mutex* m = new std::recursive_mutex();   // never destroyed
+    return *m;
+}
+
+std::vector<Channel*>& liveList()
+{
+    static std::vector<Channel*>* v = new std::vector<Channel*>();  // never destroyed
+    return *v;
+}
+
+std::atomic<uint64_t> g_RenderCounter{0};
+
+const int    kStackMinRenderWidth = 256;   // this wide or less is a thumbnail
+const double kStackMinRenderScale = 0.2;   // proxy or thumbnail render below this
+
+// Read back tolerance for a Double: the host may store in float precision.
+bool sameValue(ParamSpec::Kind k, double a, double b)
+{
+    if (k != ParamSpec::Double) return llround(a) == llround(b);
+    const double scale = std::max(1.0, std::max(std::fabs(a), std::fabs(b)));
+    return std::fabs(a - b) <= 1e-6 * scale;
+}
+
+} // namespace
+
+Channel::LiveLock::LiveLock()  { liveMutex().lock(); }
+Channel::LiveLock::~LiveLock() { liveMutex().unlock(); }
+
+void Channel::registerLive()
+{
+    try {
+        std::lock_guard<std::recursive_mutex> lk(liveMutex());
+        if (m_Registered.load()) return;
+        liveList().push_back(this);
+        m_Registered.store(true);
+    } catch (...) {
+        // A channel that is not in the list is simply never a stack target.
+    }
+}
+
+void Channel::unregisterLive()
+{
+    try {
+        std::lock_guard<std::recursive_mutex> lk(liveMutex());
+        if (!m_Registered.load()) return;
+        std::vector<Channel*>& v = liveList();
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+        m_Registered.store(false);
+    } catch (...) {
+    }
+}
+
+std::vector<Channel*> Channel::liveChannels()
+{
+    std::lock_guard<std::recursive_mutex> lk(liveMutex());
+    return liveList();
+}
+
+bool Channel::isLive(const Channel* ch)
+{
+    std::lock_guard<std::recursive_mutex> lk(liveMutex());
+    const std::vector<Channel*>& v = liveList();
+    return std::find(v.begin(), v.end(), ch) != v.end();
+}
+
+void Channel::noteRender(const OFX::RenderArguments& args)
+{
+    const int w = args.renderWindow.x2 - args.renderWindow.x1;
+    if (w <= kStackMinRenderWidth || args.renderScale.x < kStackMinRenderScale) return;
+    const uint64_t stamp = g_RenderCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    m_LastRenderStamp.store(stamp, std::memory_order_relaxed);
+    m_LastRenderTime.store(unixTimeNow(), std::memory_order_relaxed);
+}
+
+void Channel::readState(std::vector<StateEntry>& out) const
+{
+    out.clear();
+    for (size_t i = 0; i < m_SpecCount; ++i) {
+        if (i >= m_Available.size() || !m_Available[i] || !m_Specs[i].scriptName) continue;
+        const Bound& b = m_Bound[i];
+        double v = 0.0;
+        try {
+            switch (m_Specs[i].kind) {
+                case ParamSpec::Double: { double d = 0.0;   if (!b.d) continue; b.d->getValue(d); v = d;               break; }
+                case ParamSpec::Int:    { int    x = 0;     if (!b.i) continue; b.i->getValue(x); v = (double)x;       break; }
+                case ParamSpec::Bool:   { bool   x = false; if (!b.b) continue; b.b->getValue(x); v = x ? 1.0 : 0.0;   break; }
+                case ParamSpec::Choice: { int    x = 0;     if (!b.c) continue; b.c->getValue(x); v = (double)x;       break; }
+            }
+        } catch (...) {
+            continue;
+        }
+        StateEntry e;
+        e.key   = m_Specs[i].scriptName;
+        e.kind  = m_Specs[i].kind;
+        e.value = v;
+        out.push_back(e);
+    }
+}
+
+void Channel::applyLenient(const ldtjson::Value& params, const char* const* excludedKeys,
+                           LenientReport& rep, const char* editLabel)
+{
+    rep = LenientReport();
+
+    std::vector<detail::DecodedValue> values;
+    detail::decodeLenient(params, m_Specs, m_SpecCount,
+                          m_Available.empty() ? nullptr : &m_Available[0],
+                          excludedKeys, values, rep.skipped);
+    if (values.empty()) return;
+
+    std::unique_lock<std::timed_mutex> lk(m_ApplyMutex, std::defer_lock);
+    try {
+        if (!lk.try_lock_for(std::chrono::milliseconds(2000))) { rep.busy = true; return; }
+    } catch (...) {
+        rep.busy = true;
+        return;
+    }
+
+    // Same marker as a remote grade: tools that defer their UI refresh for a
+    // plugin side write (4B, 5C, 6A, see inRemoteApply()) mark it dirty
+    // instead of dropping it. Without it, 5C ignores a non user Model write.
+    RemoteApplyScope remoteScope;
+
+    std::vector<size_t> writtenIdx;
+    bool blockOpen = false;
+    try {
+        m_Effect.beginEditBlock(editLabel ? editLabel : "LookDevTools stack import");
+        blockOpen = true;
+    } catch (...) {
+        rep.hostFail = true;
+    }
+
+    for (size_t k = 0; k < values.size(); ++k) {
+        const size_t idx = values[k].specIndex;
+        const double v   = values[k].value;
+        const Bound& b   = m_Bound[idx];
+        try {
+            switch (m_Specs[idx].kind) {
+                case ParamSpec::Double: if (!b.d) throw 0; b.d->setValue(v);               break;
+                case ParamSpec::Int:    if (!b.i) throw 0; b.i->setValue((int)llround(v)); break;
+                case ParamSpec::Bool:   if (!b.b) throw 0; b.b->setValue(v != 0.0);        break;
+                case ParamSpec::Choice: if (!b.c) throw 0; b.c->setValue((int)llround(v)); break;
+            }
+            writtenIdx.push_back(k);
+        } catch (...) {
+            rep.failed.push_back(m_Specs[idx].scriptName);
+        }
+    }
+
+    if (blockOpen) {
+        try { m_Effect.endEditBlock(); } catch (...) { rep.hostFail = true; }
+    }
+    rep.written = writtenIdx.size();
+
+    // Read back what was written and count the matches.
+    for (size_t n = 0; n < writtenIdx.size(); ++n) {
+        const size_t idx  = values[writtenIdx[n]].specIndex;
+        const double want = values[writtenIdx[n]].value;
+        const Bound& b    = m_Bound[idx];
+        double got = 0.0;
+        bool   ok  = true;
+        try {
+            switch (m_Specs[idx].kind) {
+                case ParamSpec::Double: { double d = 0.0;   b.d->getValue(d); got = d;             break; }
+                case ParamSpec::Int:    { int    x = 0;     b.i->getValue(x); got = (double)x;     break; }
+                case ParamSpec::Bool:   { bool   x = false; b.b->getValue(x); got = x ? 1.0 : 0.0; break; }
+                case ParamSpec::Choice: { int    x = 0;     b.c->getValue(x); got = (double)x;     break; }
+            }
+        } catch (...) {
+            ok = false;
+        }
+        if (ok && sameValue(m_Specs[idx].kind, got, want)) ++rep.verified;
+        else rep.unverified.push_back(m_Specs[idx].scriptName);
+    }
+}
+#endif // LDT_OPENDRT_STANDALONE
 
 } // namespace control
 } // namespace ldt

@@ -16,11 +16,12 @@ and [NOTICE](NOTICE).
 
 ---
 
-## What's in 2.5.0
+## What's in 2.6.0
 
-- **Model control** with five models: **Current**, **v1.0.1**, **v1.1**,
-  **Tesseract** and **Chromagnon**. v1.1, Tesseract and Chromagnon are ports of
-  transforms from the same upstream project.
+- **Model control** with six models: **Current**, **v1.0.1**, **v1.1**,
+  **Tesseract**, **Chromagnon** and **AgX**. v1.1, Tesseract and Chromagnon are
+  ports of transforms from the same upstream project. AgX is a port of an
+  upstream AgX DCTL.
 - **My Presets**: save your own settings as presets and share them as files
   with other users (export and import).
 - **Factory Settings**: save your own starting points and pick which one new
